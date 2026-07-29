@@ -71,6 +71,11 @@ export function requestAssessmentStop(id: number): boolean {
 // 超过 5 分钟没有心跳的 running/pending 报告即为进程死亡遗留的僵尸任务。
 const REPORT_STALE_MS = 300_000;
 
+// 认领协调：进程冷启动（被 kimi.site 休眠唤醒）时，boot 与 list 都会先调用
+// resumeStaleAssessments 把可续跑的任务装入内存 jobs，再执行 markInterruptedReports。
+// markInterruptedReports 会跳过内存中的任务，因此可恢复的任务不会被误标失败，
+// 只有既不在内存、心跳也超时的任务才真正标记为"服务重启，测评被中断"。
+
 /**
  * 清理僵尸测评报告（可安全重复执行）。
  * 双重活性判定：报告自身心跳超时，且其所有子 run 也都不活跃时才标记失败——
@@ -87,6 +92,8 @@ export async function markInterruptedReports() {
         and(inArray(reports.status, ["pending", "running"]), lt(reports.updatedAt, deadline)),
       );
     for (const r of stale) {
+      // 豁免 0：报告已被本进程看门狗认领续跑（在内存 jobs 中）→ 绝不标记失败
+      if (jobs.has(r.id)) continue;
       const runIds = [
         r.qualityRunId, r.codeRunId, r.perfRunId, r.capacityRunId,
         r.longctxRunId, r.toolcallRunId, r.stabilityRunId,
@@ -526,7 +533,19 @@ async function resumeChildRun(runType: string, runId: number) {
  * 各子执行器内部的幂等护栏保证已完成的题目不会重复请求。
  * 可安全重复调用（已在内存执行中的报告直接跳过）。
  */
+let resumeMutex = false;
 export async function resumeStaleAssessments() {
+  // 互斥：防止 boot 的同步认领与看门狗首次 tick 并发导致同一报告被 resume 两次
+  if (resumeMutex) return;
+  resumeMutex = true;
+  try {
+    await doResumeStaleAssessments();
+  } finally {
+    resumeMutex = false;
+  }
+}
+
+async function doResumeStaleAssessments() {
   const db = getDb();
   const stale = await db
     .select()

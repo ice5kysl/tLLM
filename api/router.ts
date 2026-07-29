@@ -29,7 +29,7 @@ import type {
   StabilitySummary,
   ToolCallSummary,
 } from "@contracts/types";
-import { startAssessment, requestAssessmentStop, markInterruptedReports } from "./llm/assessment";
+import { startAssessment, requestAssessmentStop, markInterruptedReports, resumeStaleAssessments } from "./llm/assessment";
 import { buildReportDocx } from "./llm/reportDocx";
 import { buildReportMarkdown, codeProblemStats } from "@contracts/reportMd";
 import { startLongCtxRun, requestLongCtxStop } from "./llm/longctx";
@@ -388,7 +388,9 @@ export const appRouter = createRouter({
       }),
 
     list: publicQuery.query(async () => {
-      // 惰性清理僵尸任务（基于心跳，不会误伤活跃任务）
+      // 冷启动场景：list 往往是进程被唤醒后的首个请求。必须先让看门狗认领
+      // 可续跑的任务（装入内存），再做僵尸清理，否则仍在跑/可恢复的任务会被误标失败。
+      await resumeStaleAssessments().catch(() => {});
       await markInterruptedReports();
       return getDb().select().from(reports).orderBy(desc(reports.createdAt));
     }),
