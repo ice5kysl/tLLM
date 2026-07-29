@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "mysql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "5",
+      "when": 1785245593389,
+      "tag": "0000_safe_viper",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1785246000000,
+      "tag": "0001_extend_run_type_enum",
+      "breakpoints": true
+    }
+  ]
+}
