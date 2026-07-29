@@ -551,8 +551,16 @@ async function doResumeStaleAssessments() {
     .select()
     .from(reports)
     .where(inArray(reports.status, ["running", "pending"]));
+  const now = Date.now();
   for (const r of stale) {
-    if (jobs.has(r.id)) continue; // 本进程正在执行，跳过
+    // 在本进程内存中：若 execute 仍活跃会刷新心跳，直接跳过；
+    // 但若心跳超时（execute 因进程休眠/异常中断而泄漏，jobs 残留），强制重放。
+    if (jobs.has(r.id)) {
+      const staleMs = now - new Date(r.updatedAt as unknown as Date).getTime();
+      if (staleMs < REPORT_STALE_MS) continue; // 活跃，跳过
+      console.warn(`[watchdog] assessment ${r.id} in-memory job leaked (stale ${Math.round(staleMs / 1000)}s), force replay`);
+      jobs.delete(r.id);
+    }
     const config = r.config as AssessmentConfig;
     const endpoint = await readEndpointConfig();
     const job: AssessmentJob = { cancelled: false };
