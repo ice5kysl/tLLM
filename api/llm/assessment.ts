@@ -76,15 +76,21 @@ const REPORT_STALE_MS = 300_000;
 // markInterruptedReports 会跳过内存中的任务，因此可恢复的任务不会被误标失败，
 // 只有既不在内存、心跳也超时的任务才真正标记为"服务重启，测评被中断"。
 
+// 绝对兜底阈值：报告 24 小时无任何推进才标记失败。
+// 注意：托管容器随时可能被冻结/回收，"5 分钟无心跳"不等于任务死亡——
+// 恢复执行是看门狗的职责（resumeStaleAssessments 无限续跑，幂等护栏保证安全），
+// failed 终态只应由 execute 的真实错误产生。这里只做最后的兜底，防止极端
+// 情况下任务永远卡在 running（例如 config 损坏导致每次 resume 都在落库前崩溃）。
+const REPORT_ZOMBIE_MS = 24 * 3600_000;
+
 /**
- * 清理僵尸测评报告（可安全重复执行）。
- * 双重活性判定：报告自身心跳超时，且其所有子 run 也都不活跃时才标记失败——
- * 兼容旧版本（无心跳刷新）在长阶段执行期间不更新报告行的场景，避免误伤。
+ * 僵尸报告最终兜底（可安全重复执行）。
+ * 只有 24 小时完全无推进、且不在本进程内存、子 run 也全部不活跃时才标记失败。
  */
 export async function markInterruptedReports() {
   try {
     const db = getDb();
-    const deadline = new Date(Date.now() - REPORT_STALE_MS);
+    const deadline = new Date(Date.now() - REPORT_ZOMBIE_MS);
     const stale = await db
       .select()
       .from(reports)
@@ -92,26 +98,12 @@ export async function markInterruptedReports() {
         and(inArray(reports.status, ["pending", "running"]), lt(reports.updatedAt, deadline)),
       );
     for (const r of stale) {
-      // 豁免 0：报告已被本进程看门狗认领续跑（在内存 jobs 中）→ 绝不标记失败
+      // 豁免：报告已被本进程看门狗认领续跑（在内存 jobs 中）→ 绝不标记失败
       if (jobs.has(r.id)) continue;
       const runIds = [
         r.qualityRunId, r.codeRunId, r.perfRunId, r.capacityRunId,
         r.longctxRunId, r.toolcallRunId, r.stabilityRunId,
       ].filter((x): x is number => x != null);
-      // 豁免：任一子 run 仍在运行且近期有推进 → 任务还活着，跳过
-      if (runIds.length > 0) {
-        const active = await db
-          .select({ id: benchRuns.id })
-          .from(benchRuns)
-          .where(
-            and(
-              inArray(benchRuns.id, runIds),
-              inArray(benchRuns.status, ["pending", "running"]),
-              gt(benchRuns.updatedAt, deadline),
-            ),
-          );
-        if (active.length > 0) continue;
-      }
       await db
         .update(reports)
         .set({ status: "failed", error: "服务重启，测评被中断", finishedAt: new Date() })
@@ -193,7 +185,7 @@ export async function startAssessment(
       .update(reports)
       .set({ status: "failed", error: String(e), finishedAt: new Date() })
       .where(eq(reports.id, id));
-    jobs.delete(id);
+    if (jobs.get(id) === job) jobs.delete(id);
   });
   return id;
 }
@@ -240,10 +232,17 @@ async function execute(
   await setProgress(id, { currentStage: "探测模型能力画像" });
   let capabilities = persisted?.capabilities ?? null;
   if (!capabilities) {
+    // 探测阶段可能发起多轮长请求（二分探测上下文长度等），期间必须持续心跳，
+    // 否则容器被冻结/请求变慢超过 5 分钟就会被误判为僵尸任务
+    const probeHeartbeat = setInterval(() => {
+      void touch().catch(() => {});
+    }, 20_000);
     try {
       capabilities = await probeCapabilities(endpoint);
     } catch (e) {
       console.error("probe failed:", e);
+    } finally {
+      clearInterval(probeHeartbeat);
     }
   }
 
@@ -266,7 +265,7 @@ async function execute(
     const d = await waitForRun(qualityRunId, () => job.cancelled, touch);
     untrackRun();
     await bump(config.qualityCaseIds.length, "通用能力质量测评 · 完成");
-    if (!d || d.run.status !== "completed") throw new Error("质量测评未完成");
+    if (!d || d.run.status !== "completed") throw new Error(d?.run.error || "质量测评未完成");
   }
 
   // 2. 代码
@@ -289,7 +288,7 @@ async function execute(
     const d = await waitForRun(codeRunId, () => job.cancelled, touch);
     untrackRun();
     await bump(config.codeProblemIds.length * config.codeSamples, "代码生成能力测评 · 完成");
-    if (!d || d.run.status !== "completed") throw new Error("代码测评未完成");
+    if (!d || d.run.status !== "completed") throw new Error(d?.run.error || "代码测评未完成");
   }
 
   // 3. 工具调用
@@ -311,7 +310,7 @@ async function execute(
     const d = await waitForRun(toolcallRunId, () => job.cancelled, touch);
     untrackRun();
     await bump(config.toolcallCaseIds.length, "工具调用能力测评 · 完成");
-    if (!d || d.run.status !== "completed") throw new Error("工具调用测评未完成");
+    if (!d || d.run.status !== "completed") throw new Error(d?.run.error || "工具调用测评未完成");
   }
 
   // 4. 稳定性
@@ -334,7 +333,7 @@ async function execute(
     const d = await waitForRun(stabilityRunId, () => job.cancelled, touch);
     untrackRun();
     await bump(config.stabilityPrompts.length * config.stabilityN, "稳定性 / 一致性测评 · 完成");
-    if (!d || d.run.status !== "completed") throw new Error("稳定性测评未完成");
+    if (!d || d.run.status !== "completed") throw new Error(d?.run.error || "稳定性测评未完成");
   }
 
   // 5. 长上下文
@@ -358,7 +357,7 @@ async function execute(
       config.longctxLengths.length * config.longctxDepths.length,
       "长上下文检索测评 · 完成",
     );
-    if (!d || d.run.status !== "completed") throw new Error("长上下文测评未完成");
+    if (!d || d.run.status !== "completed") throw new Error(d?.run.error || "长上下文测评未完成");
   }
 
   // 6. 性能
@@ -387,7 +386,7 @@ async function execute(
       config.perfLatencyRounds + (config.perfIncludePrefill ? 1 : 0) + config.perfStressRequests,
       "推理性能与效率测评 · 完成",
     );
-    if (!d || d.run.status !== "completed") throw new Error("性能测评未完成");
+    if (!d || d.run.status !== "completed") throw new Error(d?.run.error || "性能测评未完成");
   }
 
   // 7. 容量
@@ -412,7 +411,7 @@ async function execute(
     const d = await waitForRun(capacityRunId, () => job.cancelled, touch);
     untrackRun();
     await bump(config.capacitySteps.length * config.capacityRequestsPerStep, "并发容量压测 · 完成");
-    if (!d || d.run.status !== "completed") throw new Error("容量测评未完成");
+    if (!d || d.run.status !== "completed") throw new Error(d?.run.error || "容量测评未完成");
   }
 
   if (job.cancelled) {
@@ -426,7 +425,7 @@ async function execute(
         finishedAt: new Date(),
       })
       .where(eq(reports.id, id));
-    jobs.delete(id);
+    if (jobs.get(id) === job) jobs.delete(id); // 只删除自己的 job，避免误删看门狗重放的新 job
     return;
   }
 
@@ -493,7 +492,7 @@ async function execute(
       finishedAt: new Date(),
     })
     .where(eq(reports.id, id));
-  jobs.delete(id);
+  if (jobs.get(id) === job) jobs.delete(id); // 只删除自己的 job
 }
 
 // ---------- 看门狗：进程存活期间自动续跑中断的报告 ----------
@@ -559,6 +558,10 @@ async function doResumeStaleAssessments() {
       const staleMs = now - new Date(r.updatedAt as unknown as Date).getTime();
       if (staleMs < REPORT_STALE_MS) continue; // 活跃，跳过
       console.warn(`[watchdog] assessment ${r.id} in-memory job leaked (stale ${Math.round(staleMs / 1000)}s), force replay`);
+      // 容器冻结-恢复场景：老 execute 可能还活着。先给它发取消信号让它在下一个
+      // 检查点自行退出（退出时只删自己的 job，不会误删下面新建的 job）
+      const old = jobs.get(r.id);
+      if (old) old.cancelled = true;
       jobs.delete(r.id);
     }
     const config = r.config as AssessmentConfig;
@@ -572,7 +575,7 @@ async function doResumeStaleAssessments() {
         .update(reports)
         .set({ status: "failed", error: String(e), finishedAt: new Date() })
         .where(eq(reports.id, r.id));
-      jobs.delete(r.id);
+      if (jobs.get(r.id) === job) jobs.delete(r.id);
     });
   }
 

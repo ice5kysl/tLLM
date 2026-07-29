@@ -17,24 +17,32 @@ import { extractPythonCode, runPythonTests } from "./exec";
 // ---------- 活跃任务（用于取消与中断恢复） ----------
 const activeJobs = new Map<number, { cancelled: boolean }>();
 
-// 基于心跳（updated_at）判定僵尸任务：运行中的任务每次推进 progress 都会刷新 updated_at；
-// 进程死亡后任务停在 running 且 updated_at 不再更新。因此可以安全重复执行本函数，
-// 不会误伤任何活跃任务（不依赖进程级内存标记，vite dev 模块重载也不受影响）。
-// 阈值需大于最长单步操作的耗时（长上下文单题可达 2~3 分钟，期间不推进 progress），
-// 取 5 分钟确保不误伤；僵尸任务清理延迟几分钟完全可接受。
-const STALE_MS = 300_000;
+// 僵尸任务最终兜底阈值：24 小时。
+// 托管容器可能随时被冻结/回收数分钟到数小时，"5 分钟无心跳"不等于任务死亡。
+// 中断 run 的恢复由看门狗（resumeStaleAssessments / 报告 execute 的 resumeRun）负责，
+// failed 终态只应由执行器的真实错误产生；这里仅防止极端情况下任务永远卡在 running。
+const ZOMBIE_MS = 24 * 3600_000;
 
 export async function markInterruptedRuns() {
   try {
-    await getDb()
-      .update(benchRuns)
-      .set({ status: "failed", error: "服务重启，测评被中断" })
+    const db = getDb();
+    const stale = await db
+      .select({ id: benchRuns.id })
+      .from(benchRuns)
       .where(
         and(
           inArray(benchRuns.status, ["pending", "running"]),
-          lt(benchRuns.updatedAt, new Date(Date.now() - STALE_MS)),
+          lt(benchRuns.updatedAt, new Date(Date.now() - ZOMBIE_MS)),
         ),
       );
+    for (const run of stale) {
+      // 豁免：执行器在本进程内存中（含看门狗已认领续跑的）→ 绝不标记失败
+      if (activeJobs.has(run.id)) continue;
+      await db
+        .update(benchRuns)
+        .set({ status: "failed", error: "服务重启，测评被中断", finishedAt: new Date() })
+        .where(eq(benchRuns.id, run.id));
+    }
   } catch (e) {
     console.error("markInterruptedRuns failed:", e);
   }
