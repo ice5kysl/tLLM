@@ -13,6 +13,7 @@ import { CODE_PROBLEMS } from "@contracts/codeSuite";
 import type { Conclusion, ReportMeta } from "@/lib/report";
 import { gradeOf, GRADE_DESC, perfScoreOf } from "@/lib/report";
 import { fmtInt, fmtMs, fmtTps } from "@/lib/format";
+import ItemDetailTable from "@/components/ItemDetailTable";
 
 interface Section {
   summary: QualitySummary | CodeSummary | PerfSummary | LongCtxSummary | ToolCallSummary | null;
@@ -501,6 +502,10 @@ export default function ReportDocument({
               </tbody>
             </table>
           )}
+
+          <div className="no-print">
+            <ItemDetailTable title="逐题完整明细（点击展开 Prompt / 回答 / 判分）" items={quality!.items} />
+          </div>
         </div>
       )}
 
@@ -588,6 +593,10 @@ export default function ReportDocument({
               })}
             </tbody>
           </table>
+
+          <div className="no-print">
+            <ItemDetailTable title="逐样本完整明细（点击展开 Prompt / 生成代码 / 判定）" items={code!.items} />
+          </div>
         </div>
       )}
 
@@ -652,6 +661,10 @@ export default function ReportDocument({
                   ))}
                 </tbody>
               </table>
+
+              <div className="no-print">
+                <ItemDetailTable title="逐题完整明细（点击展开 Prompt / 调用内容 / 判分）" items={toolcall.items} />
+              </div>
             </>
           )}
         </div>
@@ -763,6 +776,12 @@ export default function ReportDocument({
               </table>
             );
           })()}
+
+          {longctx?.items && longctx.items.length > 0 && (
+            <div className="no-print">
+              <ItemDetailTable title="逐组合完整明细（点击展开植入文本 / 回答 / 判分）" items={longctx.items} />
+            </div>
+          )}
         </div>
       )}
 
